@@ -1,0 +1,6 @@
+Package {
+    name: "bloddyjenkins"
+    version: "0.1.0"
+    entry: "bloddyjenkins.main"
+    deps: [Dep { name: "toml", source: .Blood }]
+}

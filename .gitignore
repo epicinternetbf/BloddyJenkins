@@ -1,0 +1,14 @@
+.blood/
+.bloddyjenkins/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/bloddyjenkins
+*.log
+.env
+*.pem
+*.key

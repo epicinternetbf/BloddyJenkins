@@ -1,0 +1,13 @@
+# Smallest BloddyJenkins job: no repo, steps run in a fresh workspace.
+name = "hello"
+env = ["GREETING=hello from bloddyjenkins"]
+
+[[steps]]
+name = "greet"
+run = ["python3", "-c", "import os; print(os.environ['GREETING'])"]
+timeout_seconds = 30
+
+[[steps]]
+name = "check-ci-env"
+run = ["python3", "-c", "import os, sys; sys.exit(0 if os.environ.get('CI') == 'true' else 1)"]
+timeout_seconds = 30

@@ -1,0 +1,700 @@
+namespace bloddyjenkins
+
+// BloddyJenkins Milestone 1: a Jenkins-core pipeline engine in Blood.
+// CLI only. Steps run as argv arrays, never through a shell.
+
+pub struct Step {
+    name: str,
+    argv: Vec<str>,
+    timeout_seconds: u64,
+}
+
+pub struct Job {
+    name: str,
+    repo: str,
+    branch: str,
+    dir: str,
+    env: Vec<str>,
+    steps: Vec<Step>,
+}
+
+pub struct JobError {
+    msg: str,
+}
+
+pub const MAX_JOB_BYTES: u64 = 262144
+pub const MAX_STEPS: u64 = 100
+pub const MAX_ARGS: u64 = 64
+pub const MAX_TIMEOUT_SECONDS: u64 = 86400
+pub const DEFAULT_TIMEOUT_SECONDS: u64 = 600
+
+fn is_lower(c: u8) -> bool { c >= 97 && c <= 122 }
+fn is_upper(c: u8) -> bool { c >= 65 && c <= 90 }
+fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+
+// Job and step names become directory names, so keep them boring:
+// letters, digits, dot, dash, underscore; never "." or "..".
+pub fn valid_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 { return false }
+    if s == "." || s == ".." { return false }
+    if s.starts_with(".") || s.starts_with("-") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(is_lower(c) || is_upper(c) || is_digit(c) || c == 46 || c == 45 || c == 95) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn valid_branch(s: str) -> bool {
+    if s.len() == 0 || s.len() > 255 { return false }
+    if s.starts_with("-") || s.starts_with("/") || s.ends_with("/") { return false }
+    if s.contains("..") || s.contains("//") || s.contains("@{") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= 32 || c == 127 || c == 126 || c == 94 || c == 58 || c == 63 || c == 42 || c == 91 || c == 92 {
+            return false
+        }
+    }
+    true
+}
+
+// A repo is handed to `git clone -- <repo>`, so it must never look like
+// an option, and must not smuggle whitespace or control characters.
+pub fn valid_repo(s: str) -> bool {
+    if s.len() == 0 || s.len() > 2048 { return false }
+    if s.starts_with("-") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= 32 || c == 127 { return false }
+    }
+    s.starts_with("https://") || s.starts_with("ssh://") || s.starts_with("git@") || s.starts_with("/") || s.starts_with("./") || s.starts_with("../")
+}
+
+pub fn valid_env_entry(s: str) -> bool {
+    let eq = s.find("=") ?? 0
+    if eq == 0 || eq > 128 { return false }
+    for i in 0..eq {
+        let c = s.byte(i)
+        if i == 0 {
+            if !(is_upper(c) || c == 95) { return false }
+        } else if !(is_upper(c) || is_digit(c) || c == 95) {
+            return false
+        }
+    }
+    let key = s[0..eq]
+    if key.starts_with("LD_") || key.starts_with("DYLD_") || key.starts_with("BLOOD_") {
+        return false
+    }
+    true
+}
+
+fn table_get(entries: Vec<toml.Entry>, key: str) -> Option<toml.Value> {
+    for e in entries {
+        if e.key == key { return .Some(e.value.clone()) }
+    }
+    .None
+}
+
+fn value_str(v: toml.Value) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+fn value_int(v: toml.Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+fn value_array(v: toml.Value) -> Option<Vec<toml.Value>> {
+    match v {
+        .Array(items) => .Some(items.clone()),
+        _ => .None,
+    }
+}
+
+fn value_table(v: toml.Value) -> Option<Vec<toml.Entry>> {
+    match v {
+        .Table(entries) => .Some(entries.clone()),
+        _ => .None,
+    }
+}
+
+fn opt_str(entries: Vec<toml.Entry>, key: str) -> str fails { JobError } {
+    let found = table_get(entries, key)
+    if found is .None { return "" }
+    let v = found ?? toml.Value.Str { v: "" }
+    let s = value_str(v)
+    if s is .None { fail JobError { msg: "field '$key' must be a string" } }
+    s ?? ""
+}
+
+fn parse_step(v: toml.Value, index: u64) -> Step fails { JobError } {
+    let table = value_table(v)
+    if table is .None { fail JobError { msg: "step $index must be a table" } }
+    let entries = table ?? []
+    for e in entries {
+        match e.key {
+            "name" | "run" | "timeout_seconds" => {},
+            _ => fail JobError { msg: "step $index has unknown field '${e.key}'" },
+        }
+    }
+    let name = opt_str(entries, "name")?
+    if !valid_name(name) { fail JobError { msg: "step $index has an invalid or missing name" } }
+    let run_value = table_get(entries, "run")
+    if run_value is .None { fail JobError { msg: "step '$name' is missing run = [\"program\", ...]" } }
+    let run_items = value_array(run_value ?? toml.Value.Array { items: [] })
+    if run_items is .None { fail JobError { msg: "step '$name' run must be an array of strings" } }
+    let items = run_items ?? []
+    if items.len() == 0 || items.len() > MAX_ARGS {
+        fail JobError { msg: "step '$name' run must have 1..$MAX_ARGS arguments" }
+    }
+    let argv: Vec<str> = []
+    for item in items {
+        let a = value_str(item)
+        if a is .None { fail JobError { msg: "step '$name' run arguments must all be strings" } }
+        let arg = a ?? ""
+        if arg.len() > 4096 { fail JobError { msg: "step '$name' has an argument over 4096 bytes" } }
+        argv.push(arg)
+    }
+    if argv[0].len() == 0 { fail JobError { msg: "step '$name' program must not be empty" } }
+    let timeout_value = table_get(entries, "timeout_seconds")
+    let timeout: u64 = DEFAULT_TIMEOUT_SECONDS
+    if timeout_value is .Some(tv) {
+        let n = value_int(tv)
+        if n is .None { fail JobError { msg: "step '$name' timeout_seconds must be an integer" } }
+        let secs = n ?? 0
+        if secs < 1 || secs > 86400 {
+            fail JobError { msg: "step '$name' timeout_seconds must be 1..$MAX_TIMEOUT_SECONDS" }
+        }
+        timeout = secs.to_u64()
+    }
+    Step { name, argv, timeout_seconds: timeout }
+}
+
+pub fn parse_job(text: str) -> Job fails { JobError } {
+    if text.len() > MAX_JOB_BYTES {
+        fail JobError { msg: "job file is over $MAX_JOB_BYTES bytes" }
+    }
+    let parsed = try toml.parse(text)
+    let doc = match parsed {
+        .Ok(v) => v,
+        .Err(e) => fail JobError { msg: "invalid TOML at line ${e.line} col ${e.col}: ${e.msg}" },
+    }
+    let table = value_table(doc)
+    if table is .None { fail JobError { msg: "job file must be a TOML table" } }
+    let entries = table ?? []
+    for e in entries {
+        match e.key {
+            "name" | "repo" | "branch" | "dir" | "env" | "steps" => {},
+            _ => fail JobError { msg: "unknown field '${e.key}' in job file" },
+        }
+    }
+    let name = opt_str(entries, "name")?
+    if !valid_name(name) { fail JobError { msg: "job has an invalid or missing name" } }
+    let repo = opt_str(entries, "repo")?
+    let dir = opt_str(entries, "dir")?
+    let branch = opt_str(entries, "branch")?
+    if repo.len() > 0 && dir.len() > 0 {
+        fail JobError { msg: "job '$name' must set only one of repo and dir" }
+    }
+    if repo.len() > 0 && !valid_repo(repo) {
+        fail JobError { msg: "job '$name' has an invalid repo" }
+    }
+    if branch.len() > 0 && !valid_branch(branch) {
+        fail JobError { msg: "job '$name' has an invalid branch" }
+    }
+    if branch.len() > 0 && repo.len() == 0 {
+        fail JobError { msg: "job '$name' sets branch without repo" }
+    }
+    let env: Vec<str> = []
+    let env_value = table_get(entries, "env")
+    if env_value is .Some(ev) {
+        let env_items = value_array(ev)
+        if env_items is .None { fail JobError { msg: "job '$name' env must be an array of strings" } }
+        for item in env_items ?? [] {
+            let a = value_str(item)
+            if a is .None { fail JobError { msg: "job '$name' env entries must be strings" } }
+            let entry = a ?? ""
+            if !valid_env_entry(entry) {
+                fail JobError { msg: "job '$name' has an invalid env entry (want KEY=VALUE, no LD_/DYLD_/BLOOD_ keys)" }
+            }
+            for existing in env {
+                let existing_eq = existing.find("=") ?? 0
+                let entry_eq = entry.find("=") ?? 0
+                if existing[0..existing_eq] == entry[0..entry_eq] {
+                    fail JobError { msg: "job '$name' env has a duplicate key" }
+                }
+            }
+            env.push(entry)
+        }
+        if env.len() > 64 { fail JobError { msg: "job '$name' env has over 64 entries" } }
+    }
+    let steps_value = table_get(entries, "steps")
+    if steps_value is .None { fail JobError { msg: "job '$name' is missing [[steps]]" } }
+    let step_items = value_array(steps_value ?? toml.Value.Array { items: [] })
+    if step_items is .None { fail JobError { msg: "job '$name' steps must be an array of tables" } }
+    let items = step_items ?? []
+    if items.len() == 0 || items.len() > MAX_STEPS {
+        fail JobError { msg: "job '$name' must have 1..$MAX_STEPS steps" }
+    }
+    let steps: Vec<Step> = []
+    for i in 0..items.len() {
+        let step = parse_step(items[i].clone(), i)?
+        for existing in steps {
+            if existing.name == step.name {
+                fail JobError { msg: "job '$name' has duplicate step name '${step.name}'" }
+            }
+        }
+        steps.push(step)
+    }
+    Job { name, repo, branch, dir, env, steps }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResultKind {
+    Success,
+    Failed,
+    Timeout,
+    Error,
+}
+
+pub struct StepResult {
+    name: str,
+    kind: ResultKind,
+    exit_code: i64,
+    elapsed_ms: u64,
+}
+
+pub struct BuildReport {
+    job_name: str,
+    kind: ResultKind,
+    workspace: str,
+    elapsed_ms: u64,
+    steps: Vec<StepResult>,
+}
+
+pub const MAX_LOG_BYTES: u64 = 1048576
+
+pub fn kind_name(kind: ResultKind) -> str {
+    match kind {
+        .Success => "SUCCESS",
+        .Failed => "FAILED",
+        .Timeout => "TIMEOUT",
+        .Error => "ERROR",
+    }
+}
+
+fn exit_code_of(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code(c) => c.to_i64(),
+        .Signal(n) => 128 + n.to_i64(),
+        .Unknown => -1,
+    }
+}
+
+fn truncate_log(s: str) -> str {
+    if s.len() <= MAX_LOG_BYTES { return s.clone() }
+    let cut = s[0..MAX_LOG_BYTES].clone()
+    cut.push("\n[bloddyjenkins: output truncated at $MAX_LOG_BYTES bytes]\n")
+    cut
+}
+
+// Steps get a minimal allowlisted environment, never the controller's
+// whole environment (which may hold tokens). Job env entries win.
+fn step_env(job: Job, workspace: str, include_job_env: bool) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    let allow = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR", "SystemRoot", "PATHEXT", "ComSpec"]
+    for key in allow {
+        let overridden = false
+        if include_job_env {
+            for e in job.env {
+                if e.starts_with("$key=") { overridden = true }
+            }
+        }
+        if !overridden {
+            let v = std.sys.Env.var(key)
+            if v is .Some(value) { entries.push("$key=$value") }
+        }
+    }
+    if include_job_env {
+        for e in job.env { entries.push(e.clone()) }
+    }
+    entries.push("CI=true")
+    entries.push("BLODDYJENKINS_JOB=${job.name}")
+    entries.push("BLODDYJENKINS_WORKSPACE=$workspace")
+    entries.push("GIT_TERMINAL_PROMPT=0")
+    entries
+}
+
+struct CmdOutcome {
+    kind: ResultKind,
+    exit_code: i64,
+    stdout: str,
+    stderr: str,
+    elapsed_ms: u64,
+}
+
+fn run_argv(argv: Vec<str>, cwd: str, env: Vec<str>, timeout_seconds: u64) -> CmdOutcome needs { std.sys.Process } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, timeout_seconds * 1000000000)
+    cmd.env = .Some(env.clone())
+    let result = try std.sys.Process.run_status(cmd)
+    match result {
+        .Ok(out) => {
+            if out.timed_out {
+                CmdOutcome { kind: .Timeout, exit_code: exit_code_of(out.status), stdout: out.stdout, stderr: out.stderr, elapsed_ms: out.elapsed_ms }
+            } else if exit_code_of(out.status) == 0 {
+                CmdOutcome { kind: .Success, exit_code: 0, stdout: out.stdout, stderr: out.stderr, elapsed_ms: out.elapsed_ms }
+            } else {
+                CmdOutcome { kind: .Failed, exit_code: exit_code_of(out.status), stdout: out.stdout, stderr: out.stderr, elapsed_ms: out.elapsed_ms }
+            }
+        },
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.TimedOut {
+                CmdOutcome { kind: .Timeout, exit_code: -1, stdout: "", stderr: "timed out after ${timeout_seconds}s\n", elapsed_ms: timeout_seconds * 1000 }
+            } else {
+                CmdOutcome { kind: .Error, exit_code: -1, stdout: "", stderr: "could not run ${argv[0]}: ${e.kind} (${e.path})\n", elapsed_ms: 0 }
+            }
+        },
+    }
+}
+
+fn print_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+pub fn run_job(job: Job, work_root: str) -> BuildReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    let started = std.time.wall_ns()
+    std.sys.Fs.make_dir_all(work_root)?
+    let root_abs = std.sys.Fs.resolve(work_root)?
+    let job_root = std.path.join(root_abs, job.name)
+    std.sys.Fs.make_dir_all(job_root)?
+    let build_dir = ""
+    for attempt in 0..100 {
+        let candidate = std.path.join(job_root, "${std.sys.Process.pid()}-${started}-$attempt")
+        let made = try std.sys.Fs.create_dir_mode(candidate, 448)
+        if made is .Ok(_) {
+            build_dir = candidate
+            break
+        }
+        let err = made.err() ?? std.sys.IoError { kind: .Other { code: 0 }, path: "" }
+        if err.kind != std.sys.IoKind.Exists {
+            fail err
+        }
+    }
+    if build_dir.len() == 0 {
+        fail std.sys.IoError { kind: .Exists, path: job_root }
+    }
+    let workspace = std.path.join(build_dir, "workspace")
+    std.sys.Fs.make_dir_all(workspace)?
+    let log = ""
+    let header = "== BloddyJenkins build: ${job.name} ==\nworkspace: $workspace\n"
+    log.push(header)
+    print_out(header)?
+    let env = step_env(job, workspace, true)
+    let checkout_env = step_env(job, workspace, false)
+    let cwd = workspace.clone()
+    let overall = ResultKind.Success
+    let results: Vec<StepResult> = []
+
+    if job.dir.len() > 0 {
+        cwd = std.sys.Fs.resolve(job.dir)?
+        let note = "using local dir as workspace: ${job.dir}\n"
+        log.push(note)
+        print_out(note)?
+    } else if job.repo.len() > 0 {
+        let clone_argv: Vec<str> = ["git", "clone", "--depth", "1"]
+        if job.branch.len() > 0 {
+            clone_argv.push("--branch")
+            clone_argv.push(job.branch.clone())
+        }
+        clone_argv.push("--")
+        clone_argv.push(job.repo.clone())
+        clone_argv.push(workspace.clone())
+        let clone_note = "== checkout: ${job.repo} ==\n"
+        log.push(clone_note)
+        print_out(clone_note)?
+        let cloned = run_argv(clone_argv, build_dir, checkout_env, 600)
+        let clone_log = truncate_log(cloned.stdout)
+        log.push(clone_log)
+        print_out(clone_log)?
+        let clone_err = truncate_log(cloned.stderr)
+        log.push(clone_err)
+        print_out(clone_err)?
+        if cloned.kind != .Success {
+            overall = .Error
+            let note2 = "checkout failed (${kind_name(cloned.kind)}, exit ${cloned.exit_code})\n"
+            log.push(note2)
+            print_out(note2)?
+        } else {
+            let sha = run_argv(["git", "-C", workspace.clone(), "rev-parse", "HEAD"], build_dir, checkout_env, 30)
+            if sha.kind == .Success {
+                let note3 = "commit: ${sha.stdout.trim()}\n"
+                log.push(note3)
+                print_out(note3)?
+            }
+        }
+    }
+
+    if overall == .Success {
+        for step in job.steps {
+            let step_header = "\n== step: ${step.name} ==\n"
+            log.push(step_header)
+            print_out(step_header)?
+            let outcome = run_argv(step.argv, cwd, env, step.timeout_seconds)
+            let out_log = truncate_log(outcome.stdout)
+            log.push(out_log)
+            print_out(out_log)?
+            if outcome.stderr.len() > 0 {
+                let err_log = truncate_log(outcome.stderr)
+                log.push(err_log)
+                print_out(err_log)?
+            }
+            results.push(StepResult { name: step.name.clone(), kind: outcome.kind, exit_code: outcome.exit_code, elapsed_ms: outcome.elapsed_ms })
+            let step_footer = "-- ${step.name}: ${kind_name(outcome.kind)} (exit ${outcome.exit_code}, ${outcome.elapsed_ms} ms)\n"
+            log.push(step_footer)
+            print_out(step_footer)?
+            if outcome.kind != .Success {
+                overall = outcome.kind
+                break
+            }
+        }
+    }
+
+    let elapsed_ms = timer.elapsed_ms()
+    let summary = "\n== ${job.name}: ${kind_name(overall)} in ${elapsed_ms} ms ==\n"
+    log.push(summary)
+    print_out(summary)?
+    let log_path = std.path.join(build_dir, "build.log")
+    std.sys.write_text(log_path, log)?
+    BuildReport { job_name: job.name.clone(), kind: overall, workspace, elapsed_ms, steps: results }
+}
+
+pub fn usage() -> str {
+    "BloddyJenkins - Jenkins-core in Blood (Milestone 1)\n\nUsage:\n  bloddyjenkins run <job.toml> [--work-root DIR]\n  bloddyjenkins validate <job.toml>\n  bloddyjenkins --help\n\nExit codes: 0 success, 1 build failed, 2 usage/validation error.\n"
+}
+
+fn load_job(path: str) -> Job needs { std.sys.Fs } fails { JobError } {
+    let stat_result = try std.sys.Fs.stat(path)
+    let info = match stat_result {
+        .Ok(s) => s,
+        .Err(e) => fail JobError { msg: "cannot read job file $path: ${e.kind}" },
+    }
+    if info.len > MAX_JOB_BYTES {
+        fail JobError { msg: "job file $path is over $MAX_JOB_BYTES bytes" }
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail JobError { msg: "cannot read job file $path: $kind" },
+        std.Malformed { at } => fail JobError { msg: "job file $path is not valid UTF-8 at byte $at" },
+    }
+    parse_job(text)?
+}
+
+fn cli_validate(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let result = try load_job(path)
+    match result {
+        .Ok(job) => {
+            std.sys.Stdio.write_out("ok: job '${job.name}' with ${job.steps.len()} step(s)\n")?
+            0
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("invalid job: ${e.msg}")
+            2
+        },
+    }
+}
+
+fn cli_run(path: str, work_root: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let result = try load_job(path)
+    let job = match result {
+        .Ok(j) => j,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("invalid job: ${e.msg}")
+            return 2
+        },
+    }
+    let report = run_job(job, work_root)?
+    if report.kind == .Success { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        std.sys.Stdio.write_out(usage())?
+        return 2
+    }
+    match args[0] {
+        "--help" | "-h" | "help" => {
+            std.sys.Stdio.write_out(usage())?
+            0
+        },
+        "--version" | "-V" | "version" => {
+            std.sys.Stdio.write_out("bloddyjenkins 0.1.0 (milestone 1)\n")?
+            0
+        },
+        "validate" => {
+            if args.len() != 2 {
+                std.sys.Stdio.eprintln("usage: bloddyjenkins validate <job.toml>")
+                return 2
+            }
+            cli_validate(args[1])?
+        },
+        "run" => {
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("usage: bloddyjenkins run <job.toml> [--work-root DIR]")
+                return 2
+            }
+            let work_root = ".bloddyjenkins/work"
+            let i: u64 = 2
+            loop {
+                if i >= args.len() { break }
+                if args[i] == "--work-root" && i + 1 < args.len() {
+                    work_root = args[i + 1].clone()
+                    i += 2
+                } else {
+                    std.sys.Stdio.eprintln("unknown option: ${args[i]}")
+                    return 2
+                }
+            }
+            cli_run(args[1], work_root)?
+        },
+        _ => {
+            std.sys.Stdio.eprintln("unknown command: ${args[0]}")
+            std.sys.Stdio.write_out(usage())?
+            2
+        },
+    }
+}
+
+test "valid names" {
+    assert valid_name("agentgate")
+    assert valid_name("my-job_1.2")
+    assert !valid_name("")
+    assert !valid_name("..")
+    assert !valid_name("../etc")
+    assert !valid_name("-rf")
+    assert !valid_name("a/b")
+    assert !valid_name("a b")
+}
+
+test "parses a minimal job" {
+    let job = parse_job("name = \"demo\"\n[[steps]]\nname = \"hi\"\nrun = [\"echo\", \"hello\"]\n")?
+    assert job.name == "demo"
+    assert job.steps.len() == 1
+    assert job.steps[0].argv.len() == 2
+    assert job.steps[0].timeout_seconds == DEFAULT_TIMEOUT_SECONDS
+}
+
+test "rejects bad jobs" {
+    let bad1 = try parse_job("name = \"demo\"\n")
+    assert bad1.is_err()
+    let bad2 = try parse_job("name = \"../x\"\n[[steps]]\nname = \"hi\"\nrun = [\"echo\"]\n")
+    assert bad2.is_err()
+    let bad3 = try parse_job("name = \"demo\"\nunknown = 1\n[[steps]]\nname = \"hi\"\nrun = [\"echo\"]\n")
+    assert bad3.is_err()
+    let bad4 = try parse_job("name = \"demo\"\n[[steps]]\nname = \"hi\"\nrun = []\n")
+    assert bad4.is_err()
+    let bad5 = try parse_job("not toml [[[")
+    assert bad5.is_err()
+}
+
+test "parses a full job" {
+    let text = "name = \"agentgate\"\nrepo = \"https://github.com/epicinternetbf/agentgate.git\"\nbranch = \"main\"\nenv = [\"CI=true\", \"MODE=test\"]\n[[steps]]\nname = \"test\"\nrun = [\"python3\", \"-m\", \"pytest\", \"-q\"]\ntimeout_seconds = 900\n[[steps]]\nname = \"lint\"\nrun = [\"python3\", \"-m\", \"ruff\", \"check\", \".\"]\n"
+    let job = parse_job(text)?
+    assert job.repo.starts_with("https://")
+    assert job.branch == "main"
+    assert job.env.len() == 2
+    assert job.steps.len() == 2
+    assert job.steps[0].timeout_seconds == 900
+    assert job.steps[1].timeout_seconds == DEFAULT_TIMEOUT_SECONDS
+}
+
+test "rejects dangerous or ambiguous jobs" {
+    let cases = [
+        "name = \"x\"\nrepo = \"--upload-pack=touch /tmp/pwn\"\n[[steps]]\nname = \"s\"\nrun = [\"echo\"]\n",
+        "name = \"x\"\nrepo = \"https://example.com/r.git\"\nbranch = \"-evil\"\n[[steps]]\nname = \"s\"\nrun = [\"echo\"]\n",
+        "name = \"x\"\nrepo = \"https://example.com/r.git\"\ndir = \".\"\n[[steps]]\nname = \"s\"\nrun = [\"echo\"]\n",
+        "name = \"x\"\nenv = [\"LD_PRELOAD=/tmp/evil.so\"]\n[[steps]]\nname = \"s\"\nrun = [\"echo\"]\n",
+        "name = \"x\"\nenv = [\"A=1\", \"A=2\"]\n[[steps]]\nname = \"s\"\nrun = [\"echo\"]\n",
+        "name = \"x\"\n[[steps]]\nname = \"s\"\nrun = [\"echo\"]\ntimeout_seconds = 0\n",
+        "name = \"x\"\n[[steps]]\nname = \"s\"\nrun = [\"echo\"]\ntimeout_seconds = 999999\n",
+        "name = \"x\"\n[[steps]]\nname = \"s\"\nrun = [\"echo\"]\n[[steps]]\nname = \"s\"\nrun = [\"echo\"]\n",
+        "name = \"x\"\n[[steps]]\nname = \"s\"\nrun = [\"\"]\n",
+        "name = \"x\"\n[[steps]]\nname = \"s\"\nrun = [1, 2]\n",
+    ]
+    for text in cases {
+        let result = try parse_job(text)
+        assert result.is_err()
+    }
+}
+
+test "env branch and repo validation" {
+    assert valid_env_entry("PATH=/usr/bin")
+    assert valid_env_entry("_X=1")
+    assert !valid_env_entry("=1")
+    assert !valid_env_entry("lower=1")
+    assert !valid_env_entry("NOEQUALS")
+    assert !valid_env_entry("DYLD_INSERT_LIBRARIES=/tmp/x")
+    assert valid_branch("main")
+    assert valid_branch("feature/agent-gate")
+    assert !valid_branch("../main")
+    assert !valid_branch("a b")
+    assert valid_repo("https://github.com/epicinternetbf/agentgate.git")
+    assert valid_repo("git@github.com:epicinternetbf/agentgate.git")
+    assert !valid_repo("http://example.com/r.git")
+    assert !valid_repo("-oProxyCommand=evil")
+}
+
+test "generated valid jobs always parse" (seed: u64, mut random: std.Tape) {
+    let step_count = random.pick(20) + 1
+    let text = "name = \"job-$seed\"\n"
+    for i in 0..step_count {
+        let timeout = random.pick(3600) + 1
+        text.push("[[steps]]\nname = \"step-$i\"\nrun = [\"echo\", \"arg-$i\"]\ntimeout_seconds = $timeout\n")
+    }
+    let job = parse_job(text)?
+    assert job.steps.len() == step_count
+    for step in job.steps {
+        assert step.timeout_seconds >= 1 && step.timeout_seconds <= 3600
+        assert step.argv.len() == 2
+    }
+}
+
+test "mutated jobs never crash the parser" (seed: u64, mut random: std.Tape) {
+    let alphabet = "abcxyz01 =\"[]\n._-/:#"
+    let text = ""
+    let len = random.pick(200)
+    for i in 0..len {
+        let at = random.pick(alphabet.len())
+        text.push(alphabet[at..at + 1])
+    }
+    let result = try parse_job(text)
+    if result is .Ok(job) {
+        assert valid_name(job.name)
+        assert job.steps.len() >= 1 && job.steps.len() <= MAX_STEPS
+    } else {
+        assert result.is_err()
+    }
+}
+
+test "log truncation" {
+    assert truncate_log("short") == "short"
+    let big = ""
+    for i in 0..110000 {
+        big.push("0123456789")
+    }
+    let cut = truncate_log(big)
+    assert cut.len() > MAX_LOG_BYTES && cut.len() < big.len()
+    assert cut.contains("output truncated")
+}

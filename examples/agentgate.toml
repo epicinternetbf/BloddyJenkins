@@ -1,0 +1,15 @@
+# Real job: clone AgentGate and run its test suite.
+# Needs network access and python3 with the project's dev dependencies.
+name = "agentgate"
+repo = "https://github.com/epicinternetbf/agentgate.git"
+branch = "main"
+
+[[steps]]
+name = "show-commit"
+run = ["git", "rev-parse", "HEAD"]
+timeout_seconds = 30
+
+[[steps]]
+name = "test"
+run = ["python3", "-m", "pytest", "-q"]
+timeout_seconds = 900

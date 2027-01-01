@@ -1,0 +1,12 @@
+# Deliberately failing job: step 2 must never run.
+name = "failing-demo"
+
+[[steps]]
+name = "boom"
+run = ["python3", "-c", "import sys; print('about to fail'); sys.exit(3)"]
+timeout_seconds = 30
+
+[[steps]]
+name = "never-runs"
+run = ["python3", "-c", "print('BUG: this step ran')"]
+timeout_seconds = 30
